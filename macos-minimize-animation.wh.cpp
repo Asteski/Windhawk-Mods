@@ -26,7 +26,9 @@ Definitely not inspired from MacOS.
 With a compatible WinMac Dock running, animations target the matching Dock icon and prefer 
 the Dock on the window's monitor. If no icon is available, the Dock center is used. 
 Without a Dock, animations use the Windows taskbar. 
-Set **Animation end width (pixels)** to 0 for automatic sizing or 1–64 for a fixed width.
+The animation runs behind the Dock and ends at the icon center, using its width automatically.
+
+Only Modern bends sideways for a left or right Dock. Classic narrows vertically while moving toward the icon.
 
 ## Animation style
 There are two genie styles, selectable in the settings (**Animation style**):
@@ -72,6 +74,11 @@ The Firefox-family first-window check in the app-launch animation (v3.1.7) is
 ported from **ReDrag**'s [Windows Animations](https://github.com/ramensoftware/windhawk-mods/blob/main/mods/windows-animations.wh.cpp)
 mod, which found that hiding a Gecko browser's first window with a DWM cloak can
 make it open a second window. Thanks!
+
+WinMac Dock support (v3.3.0) - Dock icon targeting, Modern side-dock genie, the Dock
+reveal and the animation end width setting - was contributed by **Asteski** -
+<https://github.com/Asteski> - the author of [WinMac Dock](https://github.com/Asteski/WinMac-Dock).
+Thanks!
 
 ## Known issues
 - On multi-monitor setups (especially the secondary display), the genie can
@@ -163,11 +170,12 @@ minimize behind it without the system's own animation getting in the way.
   plays on the window's own monitor.)
 - **Unhide taskbar or Dock during animation** - if your taskbar is set to
   auto-hide, briefly reveal it during the minimize so the genie has a visible dock
-  to flow into. With WinMac Dock, reveal the target Dock during minimize and restore.
+  to flow into. WinMac Dock can reveal for minimize, restore, and enabled launch animations.
 - **Taskbar or Dock unhide duration** - how long (ms) to keep the taskbar revealed before
   performing the deferred minimize on the auto-hide path.
 - **Animation style** - Classic (this mod's original renderer, default) or
   Modern (Potassiumuncher's Direct2D engine).
+- **Use native animation for Show desktop** lets Windows animate both directions of Win+D and the taskbar Show desktop button.
 - **Animation tile count** - mesh resolution of the modern genie (8-96, default
   35). Higher is smoother but costs more per frame. Contributed by Potassiumuncher.
 - **Excluded programs** - windows owned by these processes never animate. Use
@@ -203,6 +211,9 @@ Check out the documentation
 - duration_ms: 450
   $name: Animation duration (ms)
   $description: How long the genie animation lasts. Clamped to 50-2000.
+- native_show_desktop: false
+  $name: Use native animation for Show desktop
+  $description: Let Windows animate showing the desktop and restoring the windows with Win+D or the taskbar's Show desktop button.
 - open_animation: true
   $name: Animate window restore (open)
   $description: Play the reverse genie animation when a window is restored from the taskbar.
@@ -241,7 +252,7 @@ Check out the documentation
   $name: Unhide taskbar or Dock during animation
   $description: >-
     If the taskbar is set to auto-hide, briefly reveal it during the minimize so
-    the genie has a visible target. When targeting WinMac Dock, reveal the Dock during minimize and restore instead.
+    the genie has a visible target. When targeting WinMac Dock, reveal the Dock during minimize, restore, and enabled launch animations.
 - unhide_duration_ms: 450
   $name: Taskbar or Dock unhide duration (ms)
   $description: >-
@@ -257,9 +268,6 @@ Check out the documentation
   $options:
   - modern: Modern genie (Direct2D engine by Potassiumuncher)
   - classic: Classic genie (original)
-- end_width_px: 0
-  $name: Animation end width (pixels)
-  $description: Set 0 to match the WinMac Dock icon size automatically. Set 1-64 for a fixed width in screen pixels. Without an icon size, automatic uses the original engine width.
 - tile_count: 35
   $name: Animation tile count (modern style)
   $description: >-
@@ -280,6 +288,7 @@ Check out the documentation
 */
 // ==/WindhawkModSettings==
 
+#include <windhawk_utils.h>
 #include <windows.h>
 #include <dwmapi.h>
 #include <d2d1.h>
@@ -353,32 +362,56 @@ SetWindowPos_t SetWindowPos_Original;
 // once). Ported from Potassiumuncher's genie engine.
 ID2D1Factory* g_d2dFactory = nullptr;
 
-static HANDLE dockEngineActive;
+// Session presence signals used by the Dock to select the integration protocol.
+static HANDLE g_dockSelectorActive;
+static HANDLE g_dockEngineActive;
+static HANDLE g_dockProtocolActive;
+static UINT g_canAnimateMessage;
 struct DockLocation {
     HWND window{};
     POINT point{};
     int edge{};
     int iconPixels{};
     HMONITOR preferred{};
+    ATOM edgeAtom{};
+    HWND app{};
+    int rank{-1};
     wchar_t itemKey[64]{};
 };
 
 static BOOL CALLBACK FindWinMacDock(HWND candidate, LPARAM param) {
     auto& result = *reinterpret_cast<DockLocation*>(param);
-    int edge = (int)(INT_PTR)GetPropW(candidate, L"WinMac.Dock.GenieEdge.v2");
+    int edge = (int)(INT_PTR)GetPropW(candidate, MAKEINTRESOURCEW(result.edgeAtom));
     if (edge < 1 || edge > 4) return TRUE;
     DWORD center = (DWORD)(UINT_PTR)GetPropW(candidate, L"WinMac.Dock.GenieCenter.v2");
     if (!center) return TRUE;
     POINT midpoint{(short)LOWORD(center), (short)HIWORD(center)};
     bool preferred = MonitorFromPoint(midpoint, MONITOR_DEFAULTTONEAREST) == result.preferred;
-    if (result.window && !preferred) return TRUE;
+
     DWORD item = (DWORD)(UINT_PTR)GetPropW(candidate, result.itemKey);
+    if (!item && GetPropW(candidate, L"WinMac.Dock.GenieLookup.v3")) {
+        static const UINT lookup = RegisterWindowMessageW(L"WinMac.Dock.GenieLookup.v3");
+        HWND owner = GetAncestor(result.app, GA_ROOTOWNER);
+        for (HWND target : {result.app, owner}) {
+            DWORD_PTR point{};
+            if (lookup && target && SendMessageTimeoutW(candidate, lookup, (DWORD)(UINT_PTR)target, 0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &point) && point) {
+                item = (DWORD)point;
+                break;
+            }
+            if (target == owner) break;
+        }
+    }
+    int rank = (item ? 2 : 0) + (preferred ? 1 : 0);
+    if (rank <= result.rank) return TRUE;
+    result.rank = rank;
     result.window = candidate;
     result.edge = edge;
-    result.iconPixels = (int)(INT_PTR)GetPropW(candidate, L"WinMac.Dock.GenieIconPixels.v2");
+    result.iconPixels = std::clamp((int)(INT_PTR)GetPropW(candidate, L"WinMac.Dock.GenieIconPixels.v2"), 0, 256);
     result.point = item ? POINT{(short)LOWORD(item), (short)HIWORD(item)} : midpoint;
-    return !preferred;
+    return rank != 3;
 }
+
 
 static void PlaceGenieFrame(HWND ghost, const DockLocation& dock, bool firstFrame) {
     HWND material = dock.window ? (HWND)GetPropW(dock.window, L"WinMac.Dock.GenieMaterial.v3") : nullptr;
@@ -387,8 +420,9 @@ static void PlaceGenieFrame(HWND ghost, const DockLocation& dock, bool firstFram
         GetWindowThreadProcessId(material, &materialPid) && artworkPid == materialPid &&
         IsWindowVisible(dock.window) && IsWindowVisible(material)) {
         // Insert only our own HWND; both Dock windows keep their relative order.
-        if (firstFrame || GetWindow(ghost, GW_HWNDPREV) != dock.window)
-            if (!SetWindowPos(ghost, dock.window, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+        HWND anchor = material;
+        if (firstFrame || GetWindow(ghost, GW_HWNDPREV) != anchor)
+            if (!SetWindowPos(ghost, anchor, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
                               SWP_NOACTIVATE | SWP_NOOWNERZORDER | (firstFrame ? SWP_SHOWWINDOW : 0)) && firstFrame)
                 ShowWindow(ghost, SW_SHOWNOACTIVATE);
     } else if (firstFrame) {
@@ -398,8 +432,14 @@ static void PlaceGenieFrame(HWND ghost, const DockLocation& dock, bool firstFram
 
 static DockLocation GetWinMacDock(HWND app) {
     DockLocation result{};
+    // SetPropW with a string name registers a global atom, so if this atom does
+    // not exist no window carries the Dock property: skip the window scan and
+    // keep the taskbar path exactly as it was without WinMac Dock.
+    result.edgeAtom = GlobalFindAtomW(L"WinMac.Dock.GenieEdge.v2");
+    if (!result.edgeAtom) return result;
+    result.app = app;
     result.preferred = MonitorFromWindow(app, MONITOR_DEFAULTTONEAREST);
-    swprintf_s(result.itemKey, L"WinMac.Dock.GenieItem.%llX", (unsigned long long)(UINT_PTR)app);
+    swprintf_s(result.itemKey, L"WinMac.Dock.GenieItem.%X", (unsigned)(UINT_PTR)app);
     EnumWindows(FindWinMacDock, (LPARAM)&result);
     return result;
 }
@@ -462,6 +502,46 @@ std::mutex g_CacheMutex;
 
 // --- SETTINGS ---
 std::atomic<int> g_durationMs{450};
+static std::atomic<bool> g_nativeShowDesktop{false};
+static constexpr wchar_t DesktopAction[] = L"MacGenie.ShowDesktop.Active";
+static constexpr wchar_t DesktopInput[] = L"MacGenie.ShowDesktop.QueuedInput";
+
+#ifndef _WIN64
+using RaiseDesktopFn = void (__thiscall*)(void*, int);
+#else
+using RaiseDesktopFn = void (*)(void*, int);
+#endif
+static RaiseDesktopFn g_raiseDesktop;
+#ifdef _WIN64
+static void RaiseDesktopHook(void* tray, int flags) {
+#else
+static void __fastcall RaiseDesktopHook(void* tray, void*, int flags) {
+#endif
+    HWND shell = GetShellWindow();
+    if (!shell || !g_nativeShowDesktop.load() || GetPropW(shell, DesktopAction)) {
+        g_raiseDesktop(tray, flags);
+        return;
+    }
+    LASTINPUTINFO input{sizeof(input)};
+    GetLastInputInfo(&input);
+    SetPropW(shell, DesktopAction, (HANDLE)1);
+    g_raiseDesktop(tray, flags);
+    // Queued window commands can arrive after Explorer returns. Only match the
+    // same input for a short interval so a subsequent user action gets Genie.
+    SetPropW(shell, DesktopInput, (HANDLE)(UINT_PTR)input.dwTime);
+    RemovePropW(shell, DesktopAction);
+}
+
+static bool NativeDesktopAction() {
+    if (!g_nativeShowDesktop.load(std::memory_order_relaxed)) return false;
+    HWND shell = GetShellWindow();
+    if (!shell) return false;
+    if (GetPropW(shell, DesktopAction)) return true;
+    DWORD stamp = (DWORD)(UINT_PTR)GetPropW(shell, DesktopInput);
+    LASTINPUTINFO input{sizeof(input)};
+    return stamp && GetTickCount() - stamp <= 400 && GetLastInputInfo(&input) &&
+           stamp == input.dwTime;
+}
 std::atomic<bool> g_openAnimation{true};
 std::atomic<bool> g_launchAnimation{true};
 std::atomic<bool> g_multiMonitor{false};
@@ -470,15 +550,13 @@ std::atomic<bool> g_unhideEnabled{true};
 // false = modern Direct2D genie (Potassiumuncher's engine), true = the original
 // v2.2.0 strip-based GDI genie ("classic", the default style).
 std::atomic<bool> g_classicEngine{true};
-// Mesh resolution of the modern engine (Potassiumuncher's tile-count setting).
-static std::atomic<int> g_endWidth{0};
 
 static float EndWidth(const DockLocation& dock, float original) {
-    int width = g_endWidth.load(std::memory_order_relaxed);
-    if (!width) width = dock.iconPixels;
+    int width = dock.iconPixels;
     return width > 0 ? (float)width : original;
 }
 
+// Mesh resolution for the Modern renderer.
 std::atomic<int> g_tileCount{TILE_COUNT_DEFAULT};
 // Close animation (MrCrustyToast): on by default; hide-as-close off by default.
 std::atomic<bool> g_closeAnimation{true};
@@ -525,6 +603,7 @@ void MacGenieLoadSettings() {
     if (ms < 50) ms = 50;
     if (ms > 2000) ms = 2000;
     g_durationMs.store(ms, std::memory_order_relaxed);
+    g_nativeShowDesktop.store(Wh_GetIntSetting(L"native_show_desktop") != 0);
     g_openAnimation.store(Wh_GetIntSetting(L"open_animation") != 0, std::memory_order_relaxed);
     g_launchAnimation.store(Wh_GetIntSetting(L"launch_animation") != 0, std::memory_order_relaxed);
     g_multiMonitor.store(Wh_GetIntSetting(L"multi_monitor") != 0, std::memory_order_relaxed);
@@ -541,7 +620,6 @@ void MacGenieLoadSettings() {
     g_classicEngine.store(wcscmp(engine, L"classic") == 0, std::memory_order_relaxed);
     Wh_FreeStringSetting(engine);
 
-    g_endWidth.store(std::clamp(Wh_GetIntSetting(L"end_width_px"), 0, 64), std::memory_order_relaxed);
     int tiles = Wh_GetIntSetting(L"tile_count");
     if (tiles < TILE_COUNT_MIN) tiles = TILE_COUNT_MIN;
     if (tiles > TILE_COUNT_MAX) tiles = TILE_COUNT_MAX;
@@ -583,7 +661,31 @@ void MacGenieLoadSettings() {
 // process manipulates it (Explorer's taskbar click, the shell, the app itself),
 // so an app excluded there would still animate. Matching the window's owning
 // process here respects the exclusion no matter where the trigger came from.
+static bool IsDockOrWallpaperSurface(HWND window) {
+    if (!window) return false;
+    if (GetPropW(window, L"WinMac.Dock.GenieEdge.v2") ||
+        window == GetDesktopWindow() || window == GetShellWindow()) return true;
+
+    wchar_t cls[128]{};
+    GetClassNameW(window, cls, ARRAYSIZE(cls));
+    if (_wcsicmp(cls, L"WorkerW") == 0 || _wcsicmp(cls, L"Progman") == 0) {
+        DWORD shellPid = 0, windowPid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &shellPid);
+        GetWindowThreadProcessId(window, &windowPid);
+        return shellPid && windowPid == shellPid;
+    }
+
+    // The material surface has its own HWND. Also recognize the main surface
+    // before the Dock publishes its first icon coordinates.
+    if (_wcsicmp(cls, L"WinUIDesktopWin32WindowClass") != 0) return false;
+    wchar_t title[64]{};
+    GetWindowTextW(window, title, ARRAYSIZE(title));
+    return wcscmp(title, L"WinMac Dock") == 0 ||
+           wcscmp(title, L"WinMac Dock material surface") == 0;
+}
+
 bool MacGenieIsExcluded(HWND hWnd) {
+    if (IsDockOrWallpaperSurface(hWnd)) return true;
     {
         std::lock_guard<std::mutex> lock(g_CacheMutex);
         if (g_ExcludedPrograms.empty()) return false;
@@ -648,6 +750,7 @@ static void MacGenieUndoRisingHide(HWND hWnd, LONG_PTR originalExStyle, BOOL clo
 // only fires on real top-level windows. The size check stays on the placement /
 // window rect; the animation geometry (below) uses the DWM extended frame bounds.
 static bool MacGenieShouldAnimate(HWND hWnd) {
+    if (NativeDesktopAction() || IsDockOrWallpaperSurface(hWnd)) return false;
     if (!hWnd) return false;
     LONG_PTR style = GetWindowLongPtrW(hWnd, GWL_STYLE);
     if (style & WS_CHILD) return false;
@@ -663,6 +766,15 @@ static bool MacGenieShouldAnimate(HWND hWnd) {
     }
     if ((r.right - r.left) < 40 || (r.bottom - r.top) < 40) return false;
     return true;
+}
+
+static bool ShouldAnimateMinimizeRestore(HWND hwnd) {
+    HANDLE signal = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\WinMac.Dock.UseDefaultMinimize.v1");
+    if (signal) {
+        CloseHandle(signal);
+        return false;
+    }
+    return MacGenieShouldAnimate(hwnd);
 }
 
 // A real, top-level window with a title bar (skips child windows, tool windows,
@@ -1027,6 +1139,39 @@ static void CalculateLampVertex(float tx, float ty, float p, const Geometry& w,
 // (the default) data->hMon is the primary monitor, so a window sitting on a
 // secondary display still needs its own monitor in the union or the canvas would
 // collapse onto the primary and clip the first half of the animation.
+static double GenieRefreshHz(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (GetMonitorInfoW(monitor, &info) &&
+        EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmDisplayFrequency > 1) return mode.dmDisplayFrequency;
+
+    DWM_TIMING_INFO timing{sizeof(timing)};
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+        timing.rateRefresh.uiNumerator && timing.rateRefresh.uiDenominator)
+        return double(timing.rateRefresh.uiNumerator) / timing.rateRefresh.uiDenominator;
+    return 120.0;
+}
+
+// Advance along one fixed timeline. A late wake-up does not shift every
+// subsequent deadline, and a missed frame never triggers a catch-up burst.
+static void PaceGenieFrame(HANDLE timer, LONGLONG& deadline, LONGLONG interval, LONGLONG frequency) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    deadline += interval;
+    if (now.QuadPart >= deadline) {
+        deadline += ((now.QuadPart - deadline) / interval) * interval;
+        return;
+    }
+    LARGE_INTEGER due;
+    due.QuadPart = -std::max<LONGLONG>(1, (deadline - now.QuadPart) * 10000000 / frequency);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+        WaitForSingleObject(timer, 100);
+    else
+        Sleep((DWORD)std::max<LONGLONG>(1, -due.QuadPart / 10000));
+}
 static RECT GetGenieMonitorUnion(const RECT& winRect, HMONITOR hDockMon) {
     RECT winMon;
     HMONITOR hWinMon = MonitorFromRect(&winRect, MONITOR_DEFAULTTONEAREST);
@@ -1070,7 +1215,7 @@ static void ClampGenieCanvas(int& left, int& top, int& right, int& bottom,
     if (right < winRect.right) right = winRect.right;
     if (top   > winRect.top)   top   = winRect.top;
     if (bottom < winRect.bottom) bottom = winRect.bottom;
-    if (left  > dockX - 16)    left  = dockX - 16;   // iGeom is dockX ± 11
+    if (left  > dockX - 16)    left  = dockX - 16;   // Keep a minimum margin around the target center.
     if (right < dockX + 16)    right = dockX + 16;
 }
 
@@ -1108,7 +1253,7 @@ static bool ClipGenieCanvasToDesktop(int& left, int& top, int& right, int& botto
 // MINE's loop and lifecycle - joined worker, g_unloading early-out, the
 // first-frame sync event, g_AnimActive teardown - with HIS's Direct2D mesh
 // renderer as the per-frame draw call. Frames are paced by a high-resolution
-// waitable timer at 2x the display's refresh rate (never a busy loop), so DWM
+// waitable timer at the display's refresh rate (never a busy loop), so DWM
 // always has a fresh frame to composite at each vsync.
 // -------------------------------------------------------------------------
 DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
@@ -1227,6 +1372,13 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
     int boundTop    = (int)fminf(wGeom.y, iGeom.y);
     int boundBottom = (int)fmaxf(wGeom.y + wGeom.height, iGeom.y + iGeom.height);
 
+    if (data->dock.edge == 2 || data->dock.edge == 3) {
+        const int swayY = (int)ceilf(fmaxf(fabsf(wGeom.y - iGeom.y),
+            fabsf(wGeom.y + wGeom.height - iGeom.y - iGeom.height)) / 7.0f);
+        boundTop -= swayY;
+        boundBottom += swayY;
+    }
+
     // Trim the box to the union of the monitors actually involved, but never
     // clip the window rect or the dock target column away.
     RECT monUnion = GetGenieMonitorUnion(data->targetRect, data->hMon);
@@ -1320,17 +1472,8 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
 
     BOOL firstFrame = TRUE;
 
-    // Frame pacing, 2x the display's refresh rate (or 240 fps if we can't read
-    // it): the pacer is a rate LIMITER, not a vsync gate. Dropping the old
-    // per-frame DwmFlush removed the render_time + vsync serialization that cut
-    // delivered frames in half on fast displays; this timer caps the loop below
-    // a busy spin while still handing DWM a fresh frame at every compose tick.
-    double frameIntervalMs = 1000.0 / 240.0;   // fallback
-    DWM_TIMING_INFO ti = { sizeof(ti) };
-    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &ti)) && ti.rateRefresh.uiDenominator) {
-        double hz = (double)ti.rateRefresh.uiNumerator / ti.rateRefresh.uiDenominator;
-        frameIntervalMs = 1000.0 / (hz * 2.0);
-    }
+    const LONGLONG interval = std::max<LONGLONG>(1, llround(qpcFreq.QuadPart / GenieRefreshHz(data->hMon)));
+    LONGLONG deadline = qpcStart.QuadPart;
     HANDLE hFrameTimer = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
         TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -1344,7 +1487,6 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
     if (d2dOk) {
         for (;;) {
             QueryPerformanceCounter(&qpcNow);
-            const LARGE_INTEGER qpcFrameStart = qpcNow;
             double elapsedMs = (qpcNow.QuadPart - qpcStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
             BOOL lastFrame = (elapsedMs >= animDur);
 
@@ -1550,28 +1692,7 @@ DWORD WINAPI MacGenieAnimThread(LPVOID lpParam) {
                 if (data->hFirstFrameShown) SetEvent(data->hFirstFrameShown);
             }
 
-            // Rate-limit to ~2x refresh so we never busy-spin. The deadline is
-            // measured from the START of the frame, so the period is
-            // max(render, interval), not render + interval (a render faster than
-            // the interval just sleeps the difference; a slower one runs as-is).
-            // Capped wait keeps the g_unloading check responsive. When a frame
-            // overruns its budget, SwitchToThread still yields the quantum.
-            if (hFrameTimer) {
-                LARGE_INTEGER qpcAfter;
-                QueryPerformanceCounter(&qpcAfter);
-                double spentMs = (qpcAfter.QuadPart - qpcFrameStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
-                double waitMs = frameIntervalMs - spentMs;
-                if (waitMs > 0.1) {
-                    LARGE_INTEGER due;
-                    due.QuadPart = -(LONGLONG)(waitMs * 10000.0);   // 100ns units
-                    SetWaitableTimer(hFrameTimer, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(hFrameTimer, 100);
-                } else {
-                    SwitchToThread();   // overran the budget - yield the quantum anyway
-                }
-            } else {
-                Sleep(1);   // last resort: never spin
-            }
+            PaceGenieFrame(hFrameTimer, deadline, interval, qpcFreq.QuadPart);
         }
     }
 
@@ -1753,7 +1874,9 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     const bool dockAbove = dockY < ((float)origTop + origBottomF) * 0.5f;
     if (dockAbove) { if (dockY > (float)origTop) dockY = (float)origTop; }
     else           { if (dockY < origBottomF)    dockY = origBottomF; }
-    float dockOffsetY = desiredY - dockY;
+    // Only a WinMac Dock icon may sit inside the window's vertical span; the
+    // taskbar and close targets keep the v3.2.2 clamped endpoint.
+    const float dockOffsetY = data->dock.window ? desiredY - dockY : 0.0f;
     float neckW = W * 0.03f;
     if (neckW < 12.0f) neckW = 12.0f;
     if (neckW > 60.0f) neckW = 60.0f;
@@ -1772,6 +1895,9 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     boundRight = std::max(boundRight, (int)ceilf(dockX + neckW * 0.5f));
     int boundTop    = std::min<int>(origTop, (int)dockY);
     int boundBottom = std::max<int>(origTop + H, (int)dockY);
+    // The Dock endpoint offset moves every row by up to dockOffsetY.
+    if (dockOffsetY < 0.0f) boundTop    += (int)floorf(dockOffsetY);
+    if (dockOffsetY > 0.0f) boundBottom += (int)ceilf(dockOffsetY);
     RECT monUnion = GetGenieMonitorUnion(data->targetRect, data->hMon);
     ClampGenieCanvas(boundLeft, boundTop, boundRight, boundBottom,
                      data->targetRect, dockX, monUnion);
@@ -1843,20 +1969,15 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
         return m * m * (3.0f - 2.0f * m);
     };
 
-    // Time-based progress; frames paced at 2x refresh below (no per-frame
+    // Time-based progress; frames paced at the target display refresh below (no per-frame
     // DwmFlush, same as the modern engine, so the classic warp hits the same
     // half-rate cliff only if its per-frame work ever exceeds the interval).
     LARGE_INTEGER qpcFreq, qpcStart, qpcNow;
     QueryPerformanceFrequency(&qpcFreq);
     QueryPerformanceCounter(&qpcStart);
 
-    // Frame pacing, 2x the display's refresh rate (fallback 240 fps).
-    double frameIntervalMs = 1000.0 / 240.0;
-    DWM_TIMING_INFO ti = { sizeof(ti) };
-    if (SUCCEEDED(DwmGetCompositionTimingInfo(NULL, &ti)) && ti.rateRefresh.uiDenominator) {
-        double hz = (double)ti.rateRefresh.uiNumerator / ti.rateRefresh.uiDenominator;
-        frameIntervalMs = 1000.0 / (hz * 2.0);
-    }
+    const LONGLONG interval = std::max<LONGLONG>(1, llround(qpcFreq.QuadPart / GenieRefreshHz(data->hMon)));
+    LONGLONG deadline = qpcStart.QuadPart;
     HANDLE hFrameTimer = CreateWaitableTimerExW(
         nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
         TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -1871,7 +1992,6 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
     if (renderOk) {
         for (;;) {
             QueryPerformanceCounter(&qpcNow);
-            const LARGE_INTEGER qpcFrameStart = qpcNow;
             double elapsedMs = (qpcNow.QuadPart - qpcStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
             BOOL lastFrame = (elapsedMs >= totalMs);
             float progress = lastFrame ? 1.0f : (float)(elapsedMs / totalMs);
@@ -1968,28 +2088,7 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
                 if (data->hFirstFrameShown) SetEvent(data->hFirstFrameShown);
             }
 
-            // Rate-limit to ~2x refresh so we never busy-spin. The deadline is
-            // measured from the START of the frame, so the period is
-            // max(render, interval), not render + interval (a render faster than
-            // the interval just sleeps the difference; a slower one runs as-is).
-            // Capped wait keeps the g_unloading check responsive. When a frame
-            // overruns its budget, SwitchToThread still yields the quantum.
-            if (hFrameTimer) {
-                LARGE_INTEGER qpcAfter;
-                QueryPerformanceCounter(&qpcAfter);
-                double spentMs = (qpcAfter.QuadPart - qpcFrameStart.QuadPart) * 1000.0 / qpcFreq.QuadPart;
-                double waitMs = frameIntervalMs - spentMs;
-                if (waitMs > 0.1) {
-                    LARGE_INTEGER due;
-                    due.QuadPart = -(LONGLONG)(waitMs * 10000.0);   // 100ns units
-                    SetWaitableTimer(hFrameTimer, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(hFrameTimer, 100);
-                } else {
-                    SwitchToThread();   // overran the budget - yield the quantum anyway
-                }
-            } else {
-                Sleep(1);   // last resort: never spin
-            }
+            PaceGenieFrame(hFrameTimer, deadline, interval, qpcFreq.QuadPart);
         }
     }
 
@@ -2089,7 +2188,7 @@ DWORD WINAPI MacGenieAnimThreadClassic(LPVOID lpParam) {
 bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
                        BOOL cloakHidden = FALSE, BOOL deferredMinimize = FALSE,
                        BOOL requestedUnhide = FALSE, HWND hNextApp = NULL,
-                       BOOL isClosing = FALSE, UINT closeMsg = WM_DESTROY) {
+                       BOOL isClosing = FALSE, UINT closeMsg = WM_DESTROY, const DockLocation* knownDock = nullptr) {
     // Bound the snapshot cache: windows closed while minimized (the common
     // WM_DESTROY + PostQuitMessage path never reaches DefWindowProcW, where the
     // usual cleanup lives) would otherwise leave their full DIB behind until
@@ -2191,7 +2290,7 @@ bool StartMacGenieAnim(HWND hWnd, BOOL rising, LONG_PTR originalExStyle,
     // taskbars start near the monitor's left, centered ones at its middle.
     // A close doesn't target the taskbar (the render thread picks the edge from the
     // close-direction setting), so it skips the registry, cursor and UIA lookups.
-    DockLocation dock = isClosing ? DockLocation{} : GetWinMacDock(hWnd);
+    DockLocation dock = isClosing ? DockLocation{} : (knownDock ? *knownDock : GetWinMacDock(hWnd));
     if (dock.window && g_unhideEnabled.load(std::memory_order_relaxed)) {
         static const UINT revealDock = RegisterWindowMessageW(L"WinMac.Dock.GenieReveal.v1");
         int holdMs = std::max(g_durationMs.load(std::memory_order_relaxed),
@@ -2700,6 +2799,7 @@ static bool MacGenieHasOtherAppWindow(HWND hWnd) {
 
 // Start a close genie for hWnd. On failure everything is undone and false returned.
 static bool MacGenieStartClose(HWND hWnd, UINT closeMsg) {
+    if (IsDockOrWallpaperSurface(hWnd)) return false;
     MacGenieSetDwmTransitions(hWnd, FALSE);
     SetPropW(hWnd, L"GenieCloseAnimating", (HANDLE)1);
     if (StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE),
@@ -2873,7 +2973,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     MacGenieClearCloseHandled(hWnd);
 
     if (nCmdShow == SW_MINIMIZE || nCmdShow == SW_SHOWMINIMIZED || nCmdShow == SW_SHOWMINNOACTIVE) {
-        if (MacGenieShouldAnimate(hWnd)) {
+        if (ShouldAnimateMinimizeRestore(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
         }
@@ -2881,7 +2981,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     }
 
     if ((nCmdShow == SW_RESTORE || nCmdShow == SW_SHOWNORMAL) && IsIconic(hWnd)) {
-        if (g_openAnimation.load(std::memory_order_relaxed) && MacGenieShouldAnimate(hWnd)) {
+        if (g_openAnimation.load(std::memory_order_relaxed) && ShouldAnimateMinimizeRestore(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             // Cloak (frame-level hide, no layered-surface rebuild flash) - MINE.
             MacGenieSetCloak(hWnd, TRUE);
@@ -2904,6 +3004,9 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
 }
 
 LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
+    if (g_canAnimateMessage && Msg == g_canAnimateMessage)
+        return !g_unloading.load() && (wParam || g_openAnimation.load()) &&
+               ShouldAnimateMinimizeRestore(hWnd) && !MacGenieIsExcluded(hWnd);
     if (Msg == WM_SHOWWINDOW && wParam && !IsIconic(hWnd)) {
         MacGenieClearCloseHandled(hWnd);   // shown again: a later close animates
     }
@@ -2951,13 +3054,14 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
             if (GetPropW(hWnd, L"GenieBypass")) {
                 return DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
             }
-            if (MacGenieShouldAnimate(hWnd)) {
+            if (ShouldAnimateMinimizeRestore(hWnd)) {
                 // Auto-hide taskbar? Reveal it, defer the real minimize until the
                 // animation finishes so it doesn't slide away mid-genie.
                 // (Potassiumuncher's engine, reconciled with MINE's cloak hide.)
                 BOOL requestedUnhide = FALSE;
                 HWND hNext = NULL;
-                if (g_unhideEnabled.load(std::memory_order_relaxed) && !GetWinMacDock(hWnd).window) {
+                const DockLocation dock = GetWinMacDock(hWnd);
+                if (g_unhideEnabled.load(std::memory_order_relaxed) && !dock.window) {
                     HWND hTray = FindTaskbarForMonitor(MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST));
                     if (hTray) {
                         APPBARDATA abd = { sizeof(APPBARDATA) };
@@ -2987,7 +3091,7 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
                     // applied by us here after the first frame, and the worker does
                     // the real minimize + focus juggle at the end.
                     bool ok = StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE),
-                                                FALSE, TRUE, TRUE, hNext);
+                                                FALSE, TRUE, TRUE, hNext, FALSE, WM_DESTROY, &dock);
                     if (ok) {
                         // First frame is up (StartMacGenieAnim waited): hide the real
                         // window with a flash-free cloak; worker minimizes it later.
@@ -2997,14 +3101,15 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
                     // Spawn failed: fall back to a normal immediate minimize.
                     return DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
                 }
-                // Normal minimize (MINE): first-frame gate, then real minimize.
-                StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
+                // Normal minimize: reuse the target selected before the taskbar check.
+                StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE),
+                                  FALSE, FALSE, FALSE, nullptr, FALSE, WM_DESTROY, &dock);
             }
             return DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
         }
         else if (cmd == SC_RESTORE && IsIconic(hWnd) &&
                  g_openAnimation.load(std::memory_order_relaxed) &&
-                 MacGenieShouldAnimate(hWnd)) {
+                 ShouldAnimateMinimizeRestore(hWnd)) {
             MacGenieSetDwmTransitions(hWnd, FALSE);
             MacGenieSetCloak(hWnd, TRUE);
             LRESULT res = DefWindowProcW_Original(hWnd, Msg, wParam, lParam);
@@ -3020,12 +3125,21 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
 // unhide handling - that lives on the SC_MINIMIZE path only).
 static void MacGenieTryMinimizeAnim(HWND hWnd) {
     if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
-    if (!MacGenieShouldAnimate(hWnd)) return;
+    if (!ShouldAnimateMinimizeRestore(hWnd)) return;
     MacGenieSetDwmTransitions(hWnd, FALSE);
     StartMacGenieAnim(hWnd, FALSE, GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
 }
 
 BOOL WINAPI ShowWindowAsync_Hook(HWND hWnd, int nCmdShow) {
+    // Keep asynchronous restores on the target window's thread. Its SC_RESTORE
+    // handler can start Genie after Explorer has restored the window geometry.
+    if (nCmdShow == SW_RESTORE && IsIconic(hWnd) && g_openAnimation.load() &&
+        !g_unloading.load() && ShouldAnimateMinimizeRestore(hWnd) && !MacGenieIsExcluded(hWnd)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hWnd, &pid);
+        if (pid == GetCurrentProcessId() && PostMessageW(hWnd, WM_SYSCOMMAND, SC_RESTORE, 0))
+            return TRUE;
+    }
     if (nCmdShow == SW_HIDE) {
         // Async hide treated as a close: the hook can't hold the caller for the
         // whole genie, so the hide is performed by the render thread's teardown.
@@ -3139,9 +3253,21 @@ DWORD WINAPI MacGenieLaunchThread(LPVOID lpParam) {
 }
 
 BOOL Wh_ModInit() {
-    dockEngineActive = CreateEventW(nullptr, TRUE, TRUE, L"Local\\WinMac.Dock.OriginalGenie.v2");
+    g_canAnimateMessage = RegisterWindowMessageW(L"WinMac.Dock.GenieCanAnimate.v3");
+    g_dockSelectorActive = CreateEventExW(nullptr, L"Local\\WinMac.Dock.GenieSelector.v1", CREATE_EVENT_MANUAL_RESET, SYNCHRONIZE);
+    g_dockProtocolActive = CreateEventExW(nullptr, L"Local\\WinMac.Dock.GenieProtocol.v3", CREATE_EVENT_MANUAL_RESET, SYNCHRONIZE);
+    g_dockEngineActive = CreateEventW(nullptr, TRUE, TRUE, L"Local\\WinMac.Dock.OriginalGenie.v2");
     MacGenieLoadSettings();
 
+    if (HMODULE explorer = GetModuleHandleW(L"explorer.exe")) {
+        WindhawkUtils::SYMBOL_HOOK hooks[] = {
+            {{LR"(protected: void __cdecl CTray::_RaiseDesktop(enum RAISEDESKTOPFLAGS))",
+              LR"(protected: void __thiscall CTray::_RaiseDesktop(enum RAISEDESKTOPFLAGS))"},
+             (void**)&g_raiseDesktop, (void*)RaiseDesktopHook}
+        };
+        if (!WindhawkUtils::HookSymbols(explorer, hooks, ARRAYSIZE(hooks)))
+            Wh_Log(L"Show desktop integration unavailable: Explorer symbol not found");
+    }
     // Direct2D factory for the genie renderer (Potassiumuncher's engine). Released
     // in Wh_ModUninit. If it fails, workers skip the animation gracefully.
     HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED,
@@ -3172,7 +3298,14 @@ void Wh_ModBeforeUninit() {
 }
 
 void Wh_ModUninit() {
-    if (dockEngineActive) CloseHandle(dockEngineActive);
+    if (g_raiseDesktop) {
+        HWND shell = GetShellWindow();
+        RemovePropW(shell, DesktopAction);
+        RemovePropW(shell, DesktopInput);
+    }
+    if (g_dockSelectorActive) CloseHandle(g_dockSelectorActive);
+    if (g_dockEngineActive) CloseHandle(g_dockEngineActive);
+    if (g_dockProtocolActive) CloseHandle(g_dockProtocolActive);
     {
         // Normally already set by Wh_ModBeforeUninit; cheap insurance.
         std::lock_guard<std::mutex> lock(g_WorkerThreadsMutex);
